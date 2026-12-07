@@ -42,11 +42,17 @@ SHEET_GIDS = [
 
 TIME_REGEX = re.compile(r"^(\d{1,2})[-:](\d{2})(.*)$")
 
-# Русские названия месяцев (родительный падеж) -> номер месяца
+# Русские названия месяцев (родительский падеж) -> номер месяца
 MONTHS_RU = {
     "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
     "мая": 5, "июня": 6, "июля": 7, "августа": 8,
     "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12
+}
+
+# Конец сезона для маршрутов, у которых в таблице указано только начало
+# («с 01.05.2026»): номер маршрута -> (день, месяц) последнего дня сезона
+SEASON_END_OVERRIDES = {
+    "13": (30, 9)  # садовый маршрут: сезон 01.05 – 30.09, на сайте 17.04 – 01.10
 }
 
 def clean_text(s: str) -> str:
@@ -656,6 +662,15 @@ def parse_standard_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
     }
     if route_note:
         route["note"] = route_note
+        # Пометка «с DD.MM.YYYY» — начало сезона/запуска маршрута
+        sm = re.match(r"^с\s+(\d{2})\.(\d{2})\.\d{4}", route_note)
+        if sm:
+            season = {"startDay": int(sm.group(1)), "startMonth": int(sm.group(2))}
+            if route_number in SEASON_END_OVERRIDES:
+                ed, em = SEASON_END_OVERRIDES[route_number]
+                season["endDay"] = ed
+                season["endMonth"] = em
+            route["season"] = season
     return [route]
 
 FALLBACK_FILE = Path(__file__).parent.parent / "data_fallback.json"

@@ -1,5 +1,5 @@
 {
-  "savedAt": "07.12.2026 19:35",
+  "savedAt": "07.12.2026 19:53",
   "routesCount": 25,
   "routes": [
     {
@@ -3475,7 +3475,13 @@
           ]
         }
       ],
-      "note": "с 01.05.2026"
+      "note": "с 01.05.2026",
+      "season": {
+        "startDay": 1,
+        "startMonth": 5,
+        "endDay": 30,
+        "endMonth": 9
+      }
     },
     {
       "number": "15",
