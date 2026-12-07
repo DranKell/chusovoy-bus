@@ -17,28 +17,37 @@ from typing import List, Dict, Any, Optional
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-SHEET_ID = "1nzePEfu6Vxki9aJG8i3t4kulrf1NXOnTrL1xPdPnIhk"
+SHEET_ID = "1-8wPCglO7OdKVnS0_-NgrjhyNkuTRCeX"
 
 # All known sheet GIDs in the spreadsheet
 SHEET_GIDS = [
-    "1493284544",  # Маршрут 1
-    "1707236720",  # Маршрут 3 (будни/выходные)
-    "724645823",   # Маршрут 4
-    "1439884697",  # Маршрут 5
-    "1807952400",  # Маршрут 6
-    "1704743358",  # Маршрут 7
-    "1031206989",  # Маршрут 9
-    "412340678",   # Маршрут 10
-    "242965799",   # Маршрут 11
-    "982105709",   # Маршрут 12
-    "1981236561",  # Маршрут 15
-    "1776587544",  # Маршрут 16
-    "1147588788",  # Маршрут 17
-    "748410195",   # Маршрут 22 (Такман: утро / вечер)
-    "740366988"    # Пригородные: 0/101, 322, 323, 324, 325, 365, 373, 474
+    "187212813",   # Кладбище: сезонные 3К и 9К (только 30 и 31 мая)
+    "1938508018",  # Маршрут 1
+    "1238124138",  # Маршрут 3 (будни/выходные)
+    "820430663",   # Маршрут 4
+    "291845963",   # Маршрут 5
+    "723822759",   # Маршрут 6
+    "830847898",   # Маршрут 7
+    "395910030",   # Маршрут 9
+    "895026996",   # Маршрут 10
+    "2143186779",  # Маршрут 11
+    "1658033083",  # Маршрут 12
+    "236336795",   # Маршрут 13 (пл.ЧМЗ - Сад Березка)
+    "1862307647",  # Маршрут 15
+    "1836652979",  # Маршрут 16
+    "1337912098",  # Маршрут 17
+    "1760767248",  # Маршрут 22 (Такман: утро / вечер)
+    "2096022000"   # Пригородные: 0/101, 322, 323, 324, 325, 365, 373, 474
 ]
 
 TIME_REGEX = re.compile(r"^(\d{1,2})[-:](\d{2})(.*)$")
+
+# Русские названия месяцев (родительный падеж) -> номер месяца
+MONTHS_RU = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+    "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+    "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12
+}
 
 def clean_text(s: str) -> str:
     if not s:
@@ -55,7 +64,12 @@ def parse_time_and_note(cell_value: str) -> Optional[Dict[str, str]]:
     cleaned = clean_text(cell_value)
     if not cleaned:
         return None
-    
+
+    # Многострочные ячейки («21-45 ч/з ул. Коммунст-ая\nдо Школы №13»):
+    # схлопываем переносы, иначе TIME_REGEX (.*$ без DOTALL) не совпадает
+    # и время из такой ячейки теряется целиком.
+    cleaned = re.sub(r"\s*\n\s*", " ", cleaned).strip()
+
     m = TIME_REGEX.match(cleaned)
     if not m:
         return None
@@ -89,63 +103,87 @@ def fetch_sheet_csv(sheet_id: str, gid: str) -> List[List[str]]:
             cleaned_rows.append(cleaned_row)
     return cleaned_rows
 
-def parse_gid_740366988(rows: List[List[str]]) -> List[Dict[str, Any]]:
+def parse_suburban_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
     """
-    Complex suburban sheet with multiple routes side by side (left cols A-D, right cols E-I):
-    Routes:
-      Left: 0/101 (АС Чусовой - п.Всесвятская), 322 (п.Кучино), 325 (п.Копально), 365 (п.Центральный), 324 (ст.Калино)
-      Right: 323 (п.Мыс: В п.Мыс / Из п.Мыс), 373 (с.Сёла: В с.Сёла / Из с.Сёла), 474 (п.В/чусовские Городки - ст.Комарихинская)
+    Лист «Пригород»: два независимых блока колонок бок о бок.
+      Левый блок (колонки A-D): простые таблицы «АС Чусовой — конечная»:
+        101 (номер в таблице «0»), 322, 325, 365, 324.
+      Правый блок (колонки E-I): маршруты с направлениями (НАПРАВЛЕНИЕ: ...):
+        323 (п.Мыс), 373 (с.Сёла), 474 (Верхнечусовские Городки).
+    Блоки в таблице сдвинуты друг относительно друга, поэтому границы маршрутов
+    определяются динамически по ячейкам с номерами — жёстких номеров строк нет.
+    Время сопоставляется остановке ПОЗИЦИОННО (по колонке), а не по порядку —
+    иначе пустые ячейки и мусор вроде «0» сдвигают время не на ту остановку.
     """
+    LEFT_COLS = list(range(0, 4))
+    RIGHT_COLS = list(range(4, 10))
+
+    width = max((len(r) for r in rows), default=0)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+
+    def cell(row, idx):
+        return row[idx] if idx < len(row) else ""
+
+    def is_route_number(c):
+        return bool(re.match(r"^\d{3}$", c)) or c == "0"
+
+    def is_name_cell(c):
+        return " - " in c and not parse_time_and_note(c)
+
     routes = []
-    
-    left_ranges = []
+
+    # ---------------- ЛЕВЫЙ БЛОК ----------------
+    # Заголовок маршрута: номер в колонке A. Название («АС Чусовой - п.Кучино»)
+    # обычно на той же строке в колонке B, но у 101 («0») висит на 2 строки выше.
+    left_headers = []  # (start_row, number, name)
+    pending_name, pending_row = "", 0
     for i, row in enumerate(rows):
-        first_cell = row[0] if len(row) > 0 else ""
-        second_cell = row[1] if len(row) > 1 else ""
-        if i == 0 and "Всесвятская" in second_cell:
-            left_ranges.append((0, "101", second_cell))
-        elif re.match(r"^\d{3}$", first_cell) and "АС Чусовой" in second_cell:
-            left_ranges.append((i, first_cell, second_cell))
-    
-    for idx, (start_row, r_num, r_name) in enumerate(left_ranges):
-        end_row = left_ranges[idx + 1][0] if idx + 1 < len(left_ranges) else len(rows)
-        streets = ""
-        stops = []
-        schedule = []
-        
-        for r_idx in range(start_row, end_row):
+        if "Текущее время" in " ".join(row):
+            break
+        c0, c1 = cell(row, 0), cell(row, 1)
+        if is_name_cell(c1):
+            pending_name, pending_row = c1, i
+        if is_route_number(c0):
+            num = "101" if c0 == "0" else c0
+            if is_name_cell(c1):
+                left_headers.append((i, num, c1))
+            elif pending_name:
+                left_headers.append((pending_row, num, pending_name))
+
+    for idx, (start, num, name) in enumerate(left_headers):
+        end = left_headers[idx + 1][0] if idx + 1 < len(left_headers) else len(rows)
+        streets, stops, stop_cols, schedule = "", [], [], []
+        for r_idx in range(start, end):
             row = rows[r_idx]
-            left_cells = row[:4] if len(row) >= 4 else row
-            
-            for c in left_cells:
+            if "Текущее время" in " ".join(row):
+                break
+            for ci in LEFT_COLS:
+                c = cell(row, ci)
                 if c.startswith("Через:"):
                     streets = c.replace("Через:", "").strip()
-            
             if not stops:
-                potential = [c for c in left_cells[1:4] if c and not parse_time_and_note(c) and not c.startswith("Через:") and c != "0"]
-                if len(potential) >= 2 and any("АС" in p or "п." in p or "ст." in p for p in potential):
-                    stops = potential
-                    continue
-            
-            if stops:
-                times_in_row = []
-                for c_idx in range(1, 1 + len(stops)):
-                    if c_idx < len(left_cells):
-                        t_obj = parse_time_and_note(left_cells[c_idx])
-                        times_in_row.append(t_obj)
-                    else:
-                        times_in_row.append(None)
-                
-                if any(times_in_row):
-                    trip = {}
-                    for s_idx, stop_name in enumerate(stops):
-                        trip[stop_name] = times_in_row[s_idx]
-                    schedule.append(trip)
-        
+                cand = []
+                for ci in LEFT_COLS:
+                    c = cell(row, ci)
+                    if c and not parse_time_and_note(c) and not c.startswith("Через:") \
+                            and not is_name_cell(c) and not is_route_number(c):
+                        cand.append((ci, c))
+                if len(cand) >= 2:
+                    stop_cols = [ci for ci, _ in cand]
+                    stops = [c for _, c in cand]
+                continue
+            trip, has_time = {}, False
+            for ci, stop in zip(stop_cols, stops):
+                t = parse_time_and_note(cell(row, ci))
+                trip[stop] = t
+                if t:
+                    has_time = True
+            if has_time:
+                schedule.append(trip)
         if schedule:
             routes.append({
-                "number": r_num if r_num != "0" else "101",
-                "name": r_name,
+                "number": num,
+                "name": name,
                 "streets": streets,
                 "category": "suburban",
                 "scheduleType": "daily",
@@ -157,89 +195,212 @@ def parse_gid_740366988(rows: List[List[str]]) -> List[Dict[str, Any]]:
                 }]
             })
 
-    right_routes_info = [
-        {"num": "323", "name": "АС Чусовой - п.Мыс", "start_row": 0, "end_row": 16},
-        {"num": "373", "name": "АС Чусовой - с.Сёла", "start_row": 16, "end_row": 28},
-        {"num": "474", "name": "п.В/чусовские Городки - ст.Комарихинская", "start_row": 28, "end_row": len(rows)}
-    ]
-    
-    for r_def in right_routes_info:
-        r_num = r_def["num"]
-        r_name = r_def["name"]
+    # ---------------- ПРАВЫЙ БЛОК ----------------
+    right_headers = []  # (start_row, number, name)
+    for i, row in enumerate(rows):
+        if "Текущее время" in " ".join(row):
+            break
+        c4 = cell(row, 4)
+        if re.match(r"^\d{3}$", c4) and is_name_cell(cell(row, 5)):
+            right_headers.append((i, c4, cell(row, 5)))
+
+    for idx, (start, num, name) in enumerate(right_headers):
+        end = right_headers[idx + 1][0] if idx + 1 < len(right_headers) else len(rows)
         streets = ""
         sections = []
         current_section = None
-        
-        for r_idx in range(r_def["start_row"], r_def["end_row"]):
+        for r_idx in range(start + 1, end):
             row = rows[r_idx]
-            right_cells = row[4:] if len(row) > 4 else []
-            if not right_cells:
+            if "Текущее время" in " ".join(row):
+                break
+            cells = [(ci, cell(row, ci)) for ci in RIGHT_COLS if cell(row, ci)]
+            if not cells:
                 continue
-            
-            for c in right_cells:
+
+            direction = next((c for _, c in cells if "НАПРАВЛЕНИЕ:" in c), None)
+            if direction:
+                if current_section and current_section["schedule"]:
+                    sections.append(current_section)
+                current_section = {
+                    "title": direction.replace("НАПРАВЛЕНИЕ:", "").strip(),
+                    "type": "direction",
+                    "stops": [],
+                    "stop_cols": [],
+                    "schedule": []
+                }
+                continue
+
+            for _, c in cells:
                 if c.startswith("Через:"):
                     streets = c.replace("Через:", "").strip()
-            
-            for c in right_cells:
-                if "НАПРАВЛЕНИЕ:" in c:
-                    dir_name = c.replace("НАПРАВЛЕНИЕ:", "").strip()
-                    if current_section and current_section["schedule"]:
-                        sections.append(current_section)
-                    current_section = {
-                        "title": dir_name,
-                        "type": "direction",
-                        "stops": [],
-                        "schedule": []
-                    }
-            
-            potential_stops = []
-            for c in right_cells:
-                if c and not parse_time_and_note(c) and "НАПРАВЛЕНИЕ" not in c and not c.startswith("Через:") and c not in ["323", "373", "474"]:
-                    if any(term in c for term in ["АС", "п.", "ст.", "с.", "Городки"]):
-                        potential_stops.append(c)
-            
-            if len(potential_stops) >= 2:
+
+            # Строка остановок: 2+ текстовые ячейки (не время, не служебные)
+            cand = [(ci, c) for ci, c in cells
+                    if not parse_time_and_note(c)
+                    and not c.startswith("Через:")
+                    and not is_route_number(c)
+                    and not is_name_cell(c)]
+            if len(cand) >= 2:
                 if current_section is None:
                     current_section = {
                         "title": "Расписание",
                         "type": "direction",
-                        "stops": potential_stops,
+                        "stops": [],
+                        "stop_cols": [],
                         "schedule": []
                     }
-                else:
-                    current_section["stops"] = potential_stops
+                current_section["stop_cols"] = [ci for ci, _ in cand]
+                current_section["stops"] = [c for _, c in cand]
                 continue
-            
+
+            # Строка времени: позиционно по колонкам остановок
             if current_section and current_section["stops"]:
-                times_in_row = []
-                for c in right_cells:
-                    t_obj = parse_time_and_note(c)
-                    if t_obj:
-                        times_in_row.append(t_obj)
-                
-                if len(times_in_row) > 0 and len(times_in_row) <= len(current_section["stops"]):
-                    trip = {}
-                    for s_idx, t_val in enumerate(times_in_row):
-                        if s_idx < len(current_section["stops"]):
-                            trip[current_section["stops"][s_idx]] = t_val
+                trip, has_time = {}, False
+                for ci, stop in zip(current_section["stop_cols"], current_section["stops"]):
+                    t = parse_time_and_note(cell(row, ci))
+                    trip[stop] = t
+                    if t:
+                        has_time = True
+                if has_time:
                     current_section["schedule"].append(trip)
-        
+
         if current_section and current_section["schedule"]:
             sections.append(current_section)
-        
+
+        for s in sections:
+            s.pop("stop_cols", None)
         if sections:
             routes.append({
-                "number": r_num,
-                "name": r_name,
+                "number": num,
+                "name": name,
                 "streets": streets,
                 "category": "suburban",
                 "scheduleType": "directional",
                 "sections": sections
             })
-            
+
     return routes
 
-def parse_gid_748410195(rows: List[List[str]]) -> List[Dict[str, Any]]:
+def parse_cemetery_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
+    """
+    Лист «Кладбище»: сезонные маршруты 3К и 9К до Нового кладбища.
+    Особенность листа: каждая колонка — ОДНА ячейка со сплошным потоком
+    значений через пробел: название, «Через: ...», дни работы, остановка
+    отправления, затем времена с пометками. Курсируют только в указанные
+    дни (сейчас «30 и 31 мая»). Разбор идёт по токенам, а не по строкам.
+    """
+    width = max((len(r) for r in rows), default=0)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+
+    TIME_TOKEN = re.compile(r"^\d{1,2}[-:]\d{2}$")
+
+    def tokenize(ci):
+        text = " ".join(row[ci] for row in rows if row[ci])
+        text = text.split("Текущее время")[0]
+        return text.split()
+
+    def split_stop_and_times(tokens):
+        """['ул.Коммунистическая', '9-00', '10-00', ...] -> (остановка, [(time, note), ...])"""
+        i = 0
+        stop_tokens = []
+        while i < len(tokens) and not TIME_TOKEN.match(tokens[i]):
+            stop_tokens.append(tokens[i])
+            i += 1
+        times = []
+        cur = None
+        for tok in tokens[i:]:
+            if TIME_TOKEN.match(tok):
+                cur = tok
+                times.append([cur, ""])
+            elif cur:
+                times[-1][1] = (times[-1][1] + " " + tok).strip()
+        parsed = [parse_time_and_note(f"{t} {n}".strip()) for t, n in times]
+        return " ".join(stop_tokens), [p for p in parsed if p]
+
+    # Заголовки блоков: односимвольные ячейки с номером вида «3К» / «9К»
+    headers = []
+    for row in rows:
+        for ci, c in enumerate(row):
+            if re.match(r"^\d+К$", c):
+                headers.append((ci, c))
+
+    routes = []
+    for col, number in headers:
+        tokens = tokenize(col + 1)
+        if not tokens:
+            continue
+
+        # название — всё до слова «Через:»
+        try:
+            via_idx = tokens.index("Через:")
+            name = " ".join(tokens[:via_idx])
+        except ValueError:
+            via_idx = -1
+            name = ""
+
+        # дни работы — токены вида «30 и 31 мая»
+        days, days_idx = "", -1
+        for j, tok in enumerate(tokens):
+            if tok == "мая" and j >= 3:
+                cand = tokens[j - 3:j + 1]
+                if cand[0].isdigit() and cand[1] == "и" and cand[2].isdigit():
+                    days = " ".join(cand)
+                    days_idx = j
+                    break
+
+        streets = ""
+        if via_idx >= 0:
+            end = days_idx - 3 if days_idx > via_idx else len(tokens)
+            streets = " ".join(tokens[via_idx + 1:end]).strip().rstrip(",")
+
+        origin_stop, origin_times = split_stop_and_times(
+            tokens[days_idx + 1:] if days_idx >= 0 else tokens)
+        dest_stop, dest_times = split_stop_and_times(tokenize(col + 2))
+
+        # Даты работы в структурированном виде — фронт показывает сезонный
+        # маршрут только за 2 недели до начала и 1 день после окончания
+        season = None
+        if days:
+            day_nums = [int(x) for x in re.findall(r"\d{1,2}", days)]
+            mon_m = re.search(
+                r"января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря",
+                days.lower())
+            month = MONTHS_RU.get(mon_m.group(0)) if mon_m else None
+            if day_nums and month:
+                season = {"startDay": min(day_nums), "endDay": max(day_nums), "month": month}
+
+        if not origin_times:
+            continue
+        stops = [origin_stop, dest_stop]
+        schedule = []
+        for i in range(max(len(origin_times), len(dest_times))):
+            schedule.append({
+                origin_stop: origin_times[i] if i < len(origin_times) else None,
+                dest_stop: dest_times[i] if i < len(dest_times) else None
+            })
+
+        title = f"🗓️ Только {days}" if days else "🗓️ Сезонный рейс"
+        route = {
+            "number": number,
+            "name": name,
+            "streets": streets,
+            "category": "urban",
+            "scheduleType": "seasonal",
+            "note": f"Курсирует {days}" if days else "Сезонный маршрут",
+            "sections": [{
+                "title": title,
+                "type": "seasonal",
+                "stops": stops,
+                "schedule": schedule
+            }]
+        }
+        if season:
+            route["season"] = season
+        routes.append(route)
+
+    return routes
+
+def parse_takman_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
     """
     Route 22 (Такман): split into morning / evening sections
     """
@@ -323,7 +484,7 @@ def parse_gid_748410195(rows: List[List[str]]) -> List[Dict[str, Any]]:
         "sections": sections
     }]
 
-def parse_gid_1707236720(rows: List[List[str]]) -> List[Dict[str, Any]]:
+def parse_route3_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
     """
     Route 3: Weekday and Weekend schedules side-by-side in same rows.
     Cols B-C: Weekdays, Cols E-F: Weekends.
@@ -398,13 +559,14 @@ def parse_gid_1707236720(rows: List[List[str]]) -> List[Dict[str, Any]]:
 
 def parse_standard_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
     """
-    Standard sheet parser for routes 1, 4, 5, 6, 7, 9, 10, 11, 12, 15, 16, 17.
+    Standard sheet parser for routes 1, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17.
     """
     if not rows:
         return []
         
     route_number = ""
     route_name = ""
+    route_note = ""
     streets = ""
     day_type = "daily"
     stops = []
@@ -433,6 +595,8 @@ def parse_standard_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
         for c in row:
             if c.startswith("Через:"):
                 streets = c.replace("Через:", "").strip()
+            if re.match(r"^с\s+\d{2}\.\d{2}\.\d{4}", c):
+                route_note = c
             if "рабочие дни" in c.lower():
                 day_type = "weekday"
             if "выходные" in c.lower():
@@ -476,8 +640,8 @@ def parse_standard_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
     title = "📅 Ежедневно" if day_type == "daily" else "📅 Рабочие дни (ПН-ПТ)"
     num_val = int(route_number) if route_number.isdigit() else 0
     category = "suburban" if num_val >= 100 else "urban"
-    
-    return [{
+
+    route = {
         "number": route_number or "?",
         "name": route_name,
         "streets": streets,
@@ -489,7 +653,10 @@ def parse_standard_sheet(rows: List[List[str]]) -> List[Dict[str, Any]]:
             "stops": stops,
             "schedule": schedule
         }]
-    }]
+    }
+    if route_note:
+        route["note"] = route_note
+    return [route]
 
 FALLBACK_FILE = Path(__file__).parent.parent / "data_fallback.json"
 
@@ -569,12 +736,14 @@ def parse_all_routes() -> Dict[str, Any]:
                 fetch_errors += 1
                 continue
                 
-            if gid == "740366988":
-                routes = parse_gid_740366988(rows)
-            elif gid == "748410195":
-                routes = parse_gid_748410195(rows)
-            elif gid == "1707236720":
-                routes = parse_gid_1707236720(rows)
+            if gid == "2096022000":
+                routes = parse_suburban_sheet(rows)
+            elif gid == "187212813":
+                routes = parse_cemetery_sheet(rows)
+            elif gid == "1760767248":
+                routes = parse_takman_sheet(rows)
+            elif gid == "1238124138":
+                routes = parse_route3_sheet(rows)
             else:
                 routes = parse_standard_sheet(rows)
                 
@@ -586,10 +755,11 @@ def parse_all_routes() -> Dict[str, Any]:
             logger.error(f"Error parsing GID {gid}: {e}")
             
     def sort_key(r):
-        try:
-            return (0, int(r["number"]))
-        except ValueError:
-            return (1, r["number"])
+        # «3К» и «9К» должны идти рядом с 3 и 9, а не в конце списка
+        m = re.match(r"^(\d+)(.*)$", r["number"])
+        if m:
+            return (0, int(m.group(1)), m.group(2))
+        return (1, 0, r["number"])
             
     all_routes.sort(key=sort_key)
 

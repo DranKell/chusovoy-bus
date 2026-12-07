@@ -6,8 +6,23 @@
 (function () {
   'use strict';
 
+  // Сезонные маршруты (например, 3К/9К до Нового кладбища) видны на сайте
+  // только за 2 недели до начала работы и 1 день после окончания:
+  // при работе 30-31 мая маршрут появляется 16.05 и исчезает после 01.06.
+  function isSeasonalRouteVisible(route) {
+    if (route.scheduleType !== 'seasonal' || !route.season) return true;
+    const now = new Date();
+    const year = now.getFullYear();
+    const today = new Date(year, now.getMonth(), now.getDate());
+    const start = new Date(year, route.season.month - 1, route.season.startDay);
+    start.setDate(start.getDate() - 14);
+    const end = new Date(year, route.season.month - 1, route.season.endDay);
+    end.setDate(end.getDate() + 1);
+    return today >= start && today <= end;
+  }
+
   // Global State
-  let allRoutes = window.SCHEDULE_DATA || [];
+  let allRoutes = (window.SCHEDULE_DATA || []).filter(isSeasonalRouteVisible);
   let favorites = JSON.parse(localStorage.getItem('fav_bus_routes') || '[]');
   let currentFilter = 'all'; // all, today, urban, suburban, fav
   let searchQuery = '';

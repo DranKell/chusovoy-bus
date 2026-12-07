@@ -2,7 +2,7 @@
 
 Автономный сервис расписания движения городского и пригородного транспорта Чусовского городского округа.
 
-Сайт работает как статический веб-сервис (**Single Page Application**), собирается скриптом на Python из официальной [Google Таблицы](https://docs.google.com/spreadsheets/d/1nzePEfu6Vxki9aJG8i3t4kulrf1NXOnTrL1xPdPnIhk/htmlview) и автоматически публикуется на **GitHub Pages** по расписанию (каждые 4 часа) через **GitHub Actions**.
+Сайт работает как статический веб-сервис (**Single Page Application**), собирается скриптом на Python из официальной [Google Таблицы](https://docs.google.com/spreadsheets/d/1-8wPCglO7OdKVnS0_-NgrjhyNkuTRCeX/edit) и автоматически публикуется на **GitHub Pages** по расписанию (каждые 4 часа) через **GitHub Actions**.
 
 ---
 
