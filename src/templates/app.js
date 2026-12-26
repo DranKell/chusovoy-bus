@@ -52,6 +52,11 @@
   const schemeFilterNoneBtn = document.getElementById('schemeFilterNone');
   const schemeFilterNorthBtn = document.getElementById('schemeFilterNorth');
   const schemeFilterWestBtn = document.getElementById('schemeFilterWest');
+  const schemeMapViewport = document.querySelector('.scheme-map-viewport');
+  const schemeCabinHud = document.getElementById('schemeCabinHud');
+  const schemeCabinRoute = document.getElementById('schemeCabinRoute');
+  const schemeCabinSub = document.getElementById('schemeCabinSub');
+  const schemeCabinExitBtn = document.getElementById('schemeCabinExitBtn');
 
   // Modal Elements
   const modalBackdrop = document.getElementById('modalBackdrop');
@@ -264,6 +269,9 @@
       themeToggleBtn.innerHTML = theme === 'dark' ? '☀️' : '🌙';
       themeToggleBtn.setAttribute('title', theme === 'dark' ? 'Включить дневную тему' : 'Включить ночную тему');
     }
+
+    // Keep the 3D vector map in sync if it has already been created
+    syncSchemeMapTheme(theme);
 
     // Manage recurring headlights blink in dark theme
     if (theme === 'dark') {
@@ -721,10 +729,12 @@
       if (schemeModalBackdrop) {
         schemeModalBackdrop.classList.add('open');
         document.body.style.overflow = 'hidden';
+        schemeMapNeedsFitOnStyleLoad = true;
         setTimeout(() => {
-          initLeafletMap();
-          if (leafletMap) {
-            leafletMap.invalidateSize();
+          initSchemeMap();
+          syncSchemeMapTheme(getCurrentTheme());
+          if (schemeMap) {
+            schemeMap.resize();
           }
           renderSchemeRouteTiles();
           // By default, activate Route 6 if nothing selected
@@ -734,10 +744,17 @@
             setSchemeActiveRoute(selectedSchemeRoute);
           }
         }, 100);
+        // The sheet animates in, so re-measure the MapLibre viewport once it has settled
+        setTimeout(() => {
+          if (schemeMap) schemeMap.resize();
+        }, 360);
       }
     }
 
     function closeSchemeModal() {
+      if (busFollow) {
+        exitCabinView('modal-close');
+      }
       if (schemeModalBackdrop) {
         schemeModalBackdrop.classList.remove('open');
         document.body.style.overflow = '';
@@ -759,6 +776,13 @@
     if (schemeModalBackdrop) {
       schemeModalBackdrop.addEventListener('click', (e) => {
         if (e.target === schemeModalBackdrop) closeSchemeModal();
+      });
+    }
+
+    // Exit the 3D "from the bus cabin" follow mode
+    if (schemeCabinExitBtn) {
+      schemeCabinExitBtn.addEventListener('click', () => {
+        exitCabinView('button');
       });
     }
 
@@ -808,9 +832,14 @@
       });
     }
 
-    // Keyboard ESC to close modal
+    // Keyboard ESC: first leaves the 3D cabin-view, otherwise closes open dialogs
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        if (busFollow) {
+          e.preventDefault();
+          exitCabinView('escape');
+          return;
+        }
         if (modalBackdrop && modalBackdrop.classList.contains('open')) closeModal();
         if (schemeModalBackdrop && schemeModalBackdrop.classList.contains('open')) closeSchemeModal();
       }
@@ -1017,12 +1046,56 @@
   }
 
   // ==========================================================================
-  // LEAFLET OPENSTREETMAP INTERACTIVE BUS MAP & ROAD-SNAPPED TRACKS
+  // MAPLIBRE GL 3D VECTOR MAP, EXTRUDED BUILDINGS & ROAD-SNAPPED TRACKS
   // ==========================================================================
-  let leafletMap = null;
-  let activeTrackPolyline = null;
-  let activeBusMarkers = [];
-  let stopMarkersGroup = null;
+  let schemeMap = null;
+  let schemeMapReady = false;
+  let schemeMapStyleTheme = null;
+  let schemeMapNeedsFitOnStyleLoad = true;
+  let schemeStopMarkers = [];
+  let schemeBusMarkers = new Map();  // busKey -> { marker, el, badgeEl, svgWrapEl, routeNum }
+  let activeBusIndex = new Map();    // busKey -> latest computed bus state
+  let busFollow = null;              // { busKey, routeNum } while in 3D cabin-view
+  let busFollowHasFlown = false;
+  let cabinCameraBearing = null;     // unwrapped camera bearing for smooth shortest-turn following
+  let schemeTooltipPopup = null;
+  let schemeTooltipOwner = null;
+
+  const SCHEME_MAP_STYLES = {
+    light: 'https://tiles.openfreemap.org/styles/liberty',
+    dark: 'https://tiles.openfreemap.org/styles/dark'
+  };
+  const SCHEME_ROUTE_SOURCE = 'scheme-routes';
+  const SCHEME_ROUTE_GLOW_LAYER = 'scheme-routes-glow';
+  const SCHEME_ROUTE_MAIN_LAYER = 'scheme-routes-main';
+  const SCHEME_MAP_CENTER = [57.8148, 58.2869];
+  const SCHEME_MAP_DEFAULT_ZOOM = 14.6;
+  const SCHEME_MAP_PITCH = 58;
+  const SCHEME_MAP_BEARING = -22;
+  const SCHEME_MAP_SKY = {
+    light: {
+      'sky-color': '#6fb3f2',
+      'horizon-color': '#dcecff',
+      'fog-color': '#e6f1fb',
+      'sky-horizon-blend': 0.45,
+      'horizon-fog-blend': 0.55,
+      'fog-ground-blend': 0.15
+    },
+    dark: {
+      'sky-color': '#0a1a2e',
+      'horizon-color': '#2a5783',
+      'fog-color': '#16314a',
+      'sky-horizon-blend': 0.5,
+      'horizon-fog-blend': 0.62,
+      'fog-ground-blend': 0.22
+    }
+  };
+  // "3D view from the bus cabin": high pitch, camera looks down the road ahead
+  const CABIN_VIEW_ZOOM = 19;
+  const CABIN_VIEW_PITCH = 84;
+  const CABIN_VIEW_AHEAD_METERS = 70;
+  const CABIN_VIEW_ENTER_DURATION = 800;
+  const CABIN_VIEW_FOLLOW_DURATION = 900;
 
   // Real road-snapped tracks passed from generator
   const REAL_TRACKS = window.REAL_ROUTES_TRACKS || {};
@@ -1045,26 +1118,332 @@
     "22": "#0284c7"
   };
 
-  // Initialize Leaflet Map
-  function initLeafletMap() {
-    const container = document.getElementById('leafletMapContainer');
-    if (!container || leafletMap) return;
+  // Known stops coordinates for plotting on map ([lat, lon])
+  const KNOWN_STOPS_GEO = {
+    "Школа №13": [58.265413, 57.824473],
+    "Юбилейный": [58.268588, 57.824517],
+    "ул.Юности": [58.272237, 57.816597],
+    "Юность": [58.272237, 57.816597],
+    "Ветеран": [58.2769898, 57.8143397],
+    "ул.Мира": [58.2715, 57.8220],
+    "ул.Чкалова": [58.284481, 57.815785],
+    "пл.ЧМЗ": [58.295737, 57.814447],
+    "ДКЖ": [58.295558, 57.82934],
+    "ж/д вокзал": [58.290612, 57.841212],
+    "п.Архиповка": [58.286644, 57.858119],
+    "Архиповка": [58.286644, 57.858119],
+    "Поликлиника": [58.306167, 57.807508],
+    "Горбольница": [58.304376, 57.798129],
+    "ул.Сплавщиков": [58.313946, 57.770323],
+    "Сплавщиков": [58.313946, 57.770323],
+    "ул.Коммунистическая": [58.276787, 57.797403],
+    "Коммунистическая": [58.276787, 57.797403],
+    "пл.Металлургов": [58.2754717, 57.8315679],
+    "Металлургов": [58.2754717, 57.8315679],
+    "ул.Революционная": [58.317615, 57.8016969],
+    "Революционная": [58.317615, 57.8016969],
+    "ул.Севастопольская": [58.2715321, 57.8341574],
+    "Севастопольская": [58.2715321, 57.8341574]
+  };
 
-    // Chusovoy center: 58.285, 57.820, zoom 13
-    leafletMap = L.map('leafletMapContainer', {
-      center: [58.2869, 57.8148],
-      zoom: 13,
-      zoomControl: true,
-      attributionControl: false
+  // Terminal stops for each route (initial and turnaround/destination)
+  const ROUTE_TERMINAL_STOPS = {
+    "3": ["Школа №13", "Горбольница"],
+    "5": ["Школа №13", "ул.Сплавщиков"],
+    "6": ["Школа №13", "п.Архиповка"],
+    "7": ["пл.Металлургов", "ул.Революционная"],
+    "9": ["ул.Коммунистическая", "Горбольница"],
+    "10": ["ул.Коммунистическая", "п.Архиповка"],
+    "11": ["Школа №13", "ул.Коммунистическая"],
+    "15": ["ул.Севастопольская", "ул.Коммунистическая"]
+  };
+
+  function getCurrentTheme() {
+    return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  }
+
+  function prefersReducedMotion() {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function isSingleTrackRoute(routeNum) {
+    return Boolean(
+      routeNum &&
+      routeNum !== 'all' &&
+      routeNum !== 'none' &&
+      !routeNum.startsWith('branch_') &&
+      REAL_TRACKS[routeNum]
+    );
+  }
+
+  function getSchemeMapPadding() {
+    return window.innerWidth <= 640 ? 26 : 44;
+  }
+
+  function showSchemeMapFallback(message) {
+    const container = document.getElementById('schemeMap3d');
+    if (!container) return;
+    container.innerHTML = `<div class="scheme-map-fallback">${message}</div>`;
+  }
+
+  // Initialize MapLibre GL map with 3D vector buildings
+  function initSchemeMap() {
+    const container = document.getElementById('schemeMap3d');
+    if (!container || schemeMap) return;
+    if (typeof maplibregl === 'undefined') {
+      showSchemeMapFallback('Не удалось загрузить 3D-карту. Проверьте подключение к интернету и обновите страницу.');
+      return;
+    }
+
+    const theme = getCurrentTheme();
+    schemeMapStyleTheme = theme;
+    schemeMapReady = false;
+
+    try {
+      schemeMap = new maplibregl.Map({
+        container,
+        style: SCHEME_MAP_STYLES[theme],
+        center: SCHEME_MAP_CENTER,
+        zoom: SCHEME_MAP_DEFAULT_ZOOM,
+        pitch: SCHEME_MAP_PITCH,
+        bearing: SCHEME_MAP_BEARING,
+        minZoom: 11,
+        maxZoom: 20,
+        maxPitch: 85,
+        attributionControl: false,
+        validateStyle: false,
+        antialias: true,
+        renderWorldCopies: false
+      });
+    } catch (err) {
+      console.warn('Не удалось инициализировать 3D-карту:', err);
+      schemeMap = null;
+      showSchemeMapFallback('3D-карта недоступна в этом браузере (нужна поддержка WebGL).');
+      return;
+    }
+
+    schemeMap.addControl(new maplibregl.NavigationControl({
+      showZoom: true,
+      showCompass: true,
+      visualizePitch: true
+    }), 'top-right');
+
+    schemeMap.on('style.load', handleSchemeMapStyleLoad);
+    schemeMap.on('styleimagemissing', (e) => {
+      if (!schemeMap || !e || !e.id || schemeMap.hasImage(e.id)) return;
+      try {
+        // Blank 1x1 placeholder for optional sprite icons missing from the style
+        schemeMap.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) });
+      } catch (err) {}
+    });
+    schemeMap.on('error', (e) => {
+      const message = e && e.error ? e.error.message : '';
+      if (message) console.warn('3D-карта:', message);
+    });
+  }
+
+  // Gradient sky above the horizon (visible in high-pitch 3D cabin view)
+  function applySchemeMapSky(theme) {
+    if (!schemeMap || typeof schemeMap.setSky !== 'function') return;
+    try {
+      schemeMap.setSky(SCHEME_MAP_SKY[theme] || SCHEME_MAP_SKY.light);
+    } catch (err) {
+      console.warn('Не удалось настроить небо 3D-карты:', err);
+    }
+  }
+
+  // Single shared hover tooltip (MapLibre Popup with pointer-events disabled)
+  function showSchemeTooltip(owner, lngLat, html, offset = [0, -16]) {
+    if (!schemeMap || typeof maplibregl === 'undefined') return;
+    if (!schemeTooltipPopup) {
+      schemeTooltipPopup = new maplibregl.Popup({
+        className: 'scheme-map-tooltip',
+        closeButton: false,
+        closeOnClick: false,
+        focusAfterOpen: false,
+        maxWidth: '300px',
+        offset
+      });
+    }
+    if (typeof schemeTooltipPopup.isOpen === 'function' && schemeTooltipPopup.isOpen()) {
+      schemeTooltipPopup.setOffset(offset);
+      schemeTooltipPopup.setLngLat(lngLat);
+      schemeTooltipPopup.setHTML(html);
+    } else {
+      schemeTooltipPopup
+        .setOffset(offset)
+        .setLngLat(lngLat)
+        .setHTML(html)
+        .addTo(schemeMap);
+    }
+    schemeTooltipOwner = owner;
+  }
+
+  function hideSchemeTooltip(owner) {
+    if (owner && schemeTooltipOwner !== owner) return;
+    if (schemeTooltipPopup && typeof schemeTooltipPopup.isOpen === 'function' && schemeTooltipPopup.isOpen()) {
+      try { schemeTooltipPopup.remove(); } catch (err) {}
+    }
+    schemeTooltipOwner = null;
+  }
+
+  function setSchemeLayerPaint(layerId, prop, value) {
+    if (!schemeMap || !schemeMap.getLayer(layerId)) return;
+    try {
+      schemeMap.setPaintProperty(layerId, prop, value);
+    } catch (err) {
+      // Ignore if an OpenFreeMap style revision renames or removes the property
+    }
+  }
+
+  // Night theme: lift the near-black OpenFreeMap dark style to readable navy tints
+  function applySchemeMapStyleTweaks(theme) {
+    if (!schemeMap) return;
+    if (theme !== 'dark') return;
+
+    const darkPaint = {
+      'background': { 'background-color': '#0d1621' },
+      'water': { 'fill-color': '#17334d' },
+      'waterway': { 'line-color': '#1a3a57' },
+      'landuse_park': { 'fill-color': '#12251f' },
+      'landcover_wood': { 'fill-color': '#13261f' },
+      'landuse_residential': { 'fill-color': '#111c28', 'fill-opacity': 0.5 },
+      'building': { 'fill-color': '#101b28', 'fill-outline-color': '#22344a' },
+      'highway_path': { 'line-color': '#33465b', 'line-opacity': 0.85 },
+      'highway_minor': { 'line-color': '#36495e', 'line-opacity': 0.95 },
+      'highway_major_casing': { 'line-color': '#4a607a' },
+      'highway_major_inner': { 'line-color': '#223247' },
+      'highway_major_subtle': { 'line-color': '#31445a' },
+      'highway_motorway_casing': { 'line-color': '#506a87' },
+      'highway_motorway_inner': { 'line-color': '#283b52' },
+      'highway_motorway_subtle': { 'line-color': '#34485f' },
+      'railway': { 'line-color': '#34465a' },
+      'railway_minor': { 'line-color': '#34465a' },
+      'railway_transit': { 'line-color': '#40566e' }
+    };
+
+    Object.keys(darkPaint).forEach(layerId => {
+      const props = darkPaint[layerId];
+      Object.keys(props).forEach(prop => setSchemeLayerPaint(layerId, prop, props[prop]));
     });
 
-    // Standard free OpenStreetMap tiles (100% free, no API key required)
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-    }).addTo(leafletMap);
+    const layers = (schemeMap.getStyle() && schemeMap.getStyle().layers) || [];
+    layers.forEach(layer => {
+      if (layer.type !== 'symbol') return;
+      const sourceLayer = layer['source-layer'];
+      if (sourceLayer === 'place') {
+        setSchemeLayerPaint(layer.id, 'text-color', '#cbd5e1');
+        setSchemeLayerPaint(layer.id, 'text-halo-color', '#0d1621');
+        setSchemeLayerPaint(layer.id, 'text-halo-width', 1.4);
+      } else if (sourceLayer === 'transportation_name') {
+        setSchemeLayerPaint(layer.id, 'text-color', '#aebfd2');
+        setSchemeLayerPaint(layer.id, 'text-halo-color', '#0d1621');
+        setSchemeLayerPaint(layer.id, 'text-halo-width', 1.2);
+      } else if (sourceLayer === 'water_name') {
+        setSchemeLayerPaint(layer.id, 'text-color', '#7cc4e8');
+        setSchemeLayerPaint(layer.id, 'text-halo-color', '#0d1621');
+      } else if (sourceLayer === 'poi') {
+        setSchemeLayerPaint(layer.id, 'text-color', '#a9bccf');
+        setSchemeLayerPaint(layer.id, 'text-halo-color', '#0d1621');
+      }
+    });
+  }
 
-    stopMarkersGroup = L.layerGroup().addTo(leafletMap);
+  function setSchemeLayerLayout(layerId, prop, value) {
+    if (!schemeMap || !schemeMap.getLayer(layerId)) return;
+    try {
+      schemeMap.setLayoutProperty(layerId, prop, value);
+    } catch (err) {
+      // Ignore if an OpenFreeMap style revision renames or removes the property
+    }
+  }
+
+  // Space street-name labels further apart so they do not stack in the pitched 3D view
+  function tuneSchemeRoadLabels(theme) {
+    const spacing = 680;
+    const labelLayers = theme === 'dark'
+      ? ['highway_name_other', 'highway_name_motorway']
+      : ['highway-name-path', 'highway-name-minor', 'highway-name-major'];
+    labelLayers.forEach(layerId => setSchemeLayerLayout(layerId, 'symbol-spacing', spacing));
+  }
+
+  // Replace the default building layer with a height-coloured 3D extrusion layer
+  function prepareSchemeBuildings3D(theme) {
+    if (!schemeMap || !schemeMap.getSource('openmaptiles')) return;
+
+    const layers = (schemeMap.getStyle() && schemeMap.getStyle().layers) || [];
+    if (schemeMap.getLayer('scheme-buildings-3d')) {
+      try { schemeMap.removeLayer('scheme-buildings-3d'); } catch (err) {}
+    }
+
+    const existingIndex = layers.findIndex(layer => layer.id === 'building-3d');
+    let beforeId;
+    if (existingIndex !== -1) {
+      beforeId = layers[existingIndex + 1] ? layers[existingIndex + 1].id : undefined;
+      try { schemeMap.removeLayer('building-3d'); } catch (err) {}
+    } else {
+      // OpenFreeMap "dark" style: place extruded buildings above roads, below labels
+      const labelLayer = layers.find(layer => layer.id === 'highway_name_other')
+        || layers.find(layer => layer.type === 'symbol' && layer.id !== 'water_name');
+      beforeId = labelLayer ? labelLayer.id : undefined;
+    }
+
+    const isDark = theme === 'dark';
+    const heightExpr = ['coalesce', ['get', 'render_height'], 5];
+    const heightColor = isDark
+      ? ['interpolate', ['linear'], heightExpr, 0, '#1d3247', 10, '#284866', 24, '#3f6d92', 45, '#69a8d2', 80, '#a3dcfb']
+      : ['interpolate', ['linear'], heightExpr, 0, '#e5d6c3', 10, '#e9c99f', 22, '#e9b16c', 45, '#df8c3d', 80, '#c9681f'];
+
+    try {
+      schemeMap.addLayer({
+        id: 'scheme-buildings-3d',
+        type: 'fill-extrusion',
+        source: 'openmaptiles',
+        'source-layer': 'building',
+        minzoom: 13,
+        filter: ['!', ['has', 'hide_3d']],
+        paint: {
+          'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+          'fill-extrusion-height': heightExpr,
+          'fill-extrusion-color': heightColor,
+          'fill-extrusion-opacity': isDark ? 0.94 : 0.92,
+          'fill-extrusion-vertical-gradient': true
+        }
+      }, beforeId);
+    } catch (err) {
+      console.warn('Не удалось добавить слой 3D-зданий:', err);
+    }
+  }
+
+  function handleSchemeMapStyleLoad() {
+    if (!schemeMap) return;
+    const theme = getCurrentTheme();
+    schemeMapStyleTheme = theme;
+    hideSchemeTooltip();
+    applySchemeMapSky(theme);
+    applySchemeMapStyleTweaks(theme);
+    tuneSchemeRoadLabels(theme);
+    prepareSchemeBuildings3D(theme);
+    schemeMapReady = true;
+
+    const shouldFit = schemeMapNeedsFitOnStyleLoad && !busFollow;
+    schemeMapNeedsFitOnStyleLoad = false;
+    drawRouteOnMap(selectedSchemeRoute, { fit: shouldFit });
+    updateLiveMapRadar();
+    applyCabinInteractionLock();
+  }
+
+  function syncSchemeMapTheme(theme) {
+    if (!schemeMap) return;
+    const normalized = theme === 'dark' ? 'dark' : 'light';
+    if (schemeMapStyleTheme === normalized) return;
+    schemeMapStyleTheme = normalized;
+    schemeMapReady = false;
+    try {
+      schemeMap.setStyle(SCHEME_MAP_STYLES[normalized], { diff: false });
+    } catch (err) {
+      console.warn('Не удалось переключить стиль 3D-карты:', err);
+    }
   }
 
   // Render right sidebar route selection tiles
@@ -1114,6 +1493,11 @@
   function setSchemeActiveRoute(routeNum) {
     selectedSchemeRoute = routeNum;
 
+    // Leaving the current route always leaves 3D cabin follow mode
+    if (busFollow) {
+      exitCabinView('route-change', { restoreView: false });
+    }
+
     // Update tile button active states
     if (schemeRouteTilesContainer) {
       const tileBtns = schemeRouteTilesContainer.querySelectorAll('.route-tile-btn');
@@ -1141,131 +1525,229 @@
     updateLiveMapRadar();
   }
 
-  // Draw road-aligned polyline on Leaflet map
-  function drawRouteOnMap(routeNum) {
-    if (!leafletMap) return;
-
-    // Remove existing track and markers
-    if (activeTrackPolyline) {
-      leafletMap.removeLayer(activeTrackPolyline);
-      activeTrackPolyline = null;
+  // Which REAL_TRACKS routes belong to the current selection
+  function getTrackRouteKeys(routeNum) {
+    if (routeNum === 'all') return Object.keys(REAL_TRACKS);
+    if (routeNum === 'branch_northern') {
+      return Object.keys(REAL_TRACKS).filter(k => REAL_TRACKS[k].branch === 'northern');
     }
-    if (stopMarkersGroup) {
-      stopMarkersGroup.clearLayers();
+    if (routeNum === 'branch_western') {
+      return Object.keys(REAL_TRACKS).filter(k => REAL_TRACKS[k].branch === 'western');
     }
+    if (REAL_TRACKS[routeNum]) return [routeNum];
+    return [];
+  }
 
-    if (routeNum === 'none') {
-      return;
-    }
+  // Fit the 3D map to the routes of the current selection (overview, not cabin mode)
+  function fitSchemeMapToSelection(routeNum = selectedSchemeRoute, options = {}) {
+    if (!schemeMap || !schemeMapReady || typeof maplibregl === 'undefined') return false;
 
-    // Determine which routes to draw
-    let routesToDraw = [];
-    if (routeNum === 'all') {
-      routesToDraw = Object.keys(REAL_TRACKS);
-    } else if (routeNum === 'branch_northern') {
-      routesToDraw = Object.keys(REAL_TRACKS).filter(k => REAL_TRACKS[k].branch === 'northern');
-    } else if (routeNum === 'branch_western') {
-      routesToDraw = Object.keys(REAL_TRACKS).filter(k => REAL_TRACKS[k].branch === 'western');
-    } else if (REAL_TRACKS[routeNum]) {
-      routesToDraw = [routeNum];
-    }
-
-    if (routesToDraw.length === 0) return;
-
-    const layers = [];
-    routesToDraw.forEach(rKey => {
+    const bounds = new maplibregl.LngLatBounds();
+    let hasPoints = false;
+    getTrackRouteKeys(routeNum).forEach(rKey => {
       const trackData = REAL_TRACKS[rKey];
-      if (!trackData || !trackData.points || !trackData.points.length) return;
-
-      const color = trackData.color || ROUTE_BRAND_COLORS[rKey] || '#f59e0b';
-
-      // Outer glow line
-      const glowLine = L.polyline(trackData.points, {
-        color: color,
-        weight: 9,
-        opacity: 0.35,
-        lineCap: 'round',
-        lineJoin: 'round'
+      if (!trackData || !trackData.points) return;
+      trackData.points.forEach(pt => {
+        bounds.extend([pt[1], pt[0]]);
+        hasPoints = true;
       });
-
-      // Main sharp line
-      const mainLine = L.polyline(trackData.points, {
-        color: color,
-        weight: 5,
-        opacity: 0.95,
-        lineCap: 'round',
-        lineJoin: 'round'
-      });
-
-      layers.push(glowLine, mainLine);
     });
+    if (!hasPoints) return false;
 
-    if (layers.length > 0) {
-      activeTrackPolyline = L.featureGroup(layers).addTo(leafletMap);
-      leafletMap.fitBounds(activeTrackPolyline.getBounds(), { padding: [40, 40], maxZoom: 15 });
+    const pad = options.padding !== undefined ? options.padding : getSchemeMapPadding();
+    const duration = options.duration !== undefined
+      ? options.duration
+      : (prefersReducedMotion() ? 0 : 850);
+
+    schemeMap.fitBounds(bounds, {
+      padding: { top: pad, bottom: pad, left: pad, right: pad },
+      maxZoom: options.maxZoom || 15,
+      pitch: SCHEME_MAP_PITCH,
+      bearing: SCHEME_MAP_BEARING,
+      duration,
+      essential: true
+    });
+    return true;
+  }
+
+  // Return from cabin view to the ordinary route overview
+  function restoreSchemeOverview(duration) {
+    if (!schemeMap || !schemeMapReady) return;
+    const animDuration = duration !== undefined ? duration : (prefersReducedMotion() ? 0 : 900);
+    if (fitSchemeMapToSelection(selectedSchemeRoute, { duration: animDuration })) return;
+
+    schemeMap.easeTo({
+      center: SCHEME_MAP_CENTER,
+      zoom: SCHEME_MAP_DEFAULT_ZOOM,
+      pitch: SCHEME_MAP_PITCH,
+      bearing: SCHEME_MAP_BEARING,
+      duration: animDuration,
+      essential: true
+    });
+  }
+
+  // Insert route layers above 3D buildings/extrusions but below map labels
+  function getSchemeOverlayBeforeId() {
+    if (!schemeMap) return undefined;
+    const layers = (schemeMap.getStyle() && schemeMap.getStyle().layers) || [];
+    let lastExtrusionIdx = -1;
+    layers.forEach((layer, idx) => {
+      if (layer.type === 'fill-extrusion') lastExtrusionIdx = idx;
+    });
+    const labelAfterBuildings = layers.slice(lastExtrusionIdx + 1).find(layer => layer.type === 'symbol');
+    return labelAfterBuildings ? labelAfterBuildings.id : undefined;
+  }
+
+  function ensureSchemeRouteLayers() {
+    if (!schemeMap) return;
+    if (!schemeMap.getSource(SCHEME_ROUTE_SOURCE)) {
+      schemeMap.addSource(SCHEME_ROUTE_SOURCE, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] }
+      });
     }
 
-    // Known stops coordinates for plotting on map
-    const KNOWN_STOPS_GEO = {
-      "Школа №13": [58.265413, 57.824473],
-      "Юбилейный": [58.268588, 57.824517],
-      "ул.Юности": [58.272237, 57.816597],
-      "Юность": [58.272237, 57.816597],
-      "Ветеран": [58.2769898, 57.8143397],
-      "ул.Мира": [58.2715, 57.8220],
-      "ул.Чкалова": [58.284481, 57.815785],
-      "пл.ЧМЗ": [58.295737, 57.814447],
-      "ДКЖ": [58.295558, 57.82934],
-      "ж/д вокзал": [58.290612, 57.841212],
-      "п.Архиповка": [58.286644, 57.858119],
-      "Архиповка": [58.286644, 57.858119],
-      "Поликлиника": [58.306167, 57.807508],
-      "Горбольница": [58.304376, 57.798129],
-      "ул.Сплавщиков": [58.313946, 57.770323],
-      "Сплавщиков": [58.313946, 57.770323],
-      "ул.Коммунистическая": [58.276787, 57.797403],
-      "Коммунистическая": [58.276787, 57.797403],
-      "пл.Металлургов": [58.2754717, 57.8315679],
-      "Металлургов": [58.2754717, 57.8315679],
-      "ул.Революционная": [58.317615, 57.8016969],
-      "Революционная": [58.317615, 57.8016969],
-      "ул.Севастопольская": [58.2715321, 57.8341574],
-      "Севастопольская": [58.2715321, 57.8341574]
-    };
+    const beforeId = getSchemeOverlayBeforeId();
 
-    // Terminal stops for each route (initial and turnaround/destination)
-    const ROUTE_TERMINAL_STOPS = {
-      "3": ["Школа №13", "Горбольница"],
-      "5": ["Школа №13", "ул.Сплавщиков"],
-      "6": ["Школа №13", "п.Архиповка"],
-      "7": ["пл.Металлургов", "ул.Революционная"],
-      "9": ["ул.Коммунистическая", "Горбольница"],
-      "10": ["ул.Коммунистическая", "п.Архиповка"],
-      "11": ["Школа №13", "ул.Коммунистическая"],
-      "15": ["ул.Севастопольская", "ул.Коммунистическая"]
-    };
+    if (!schemeMap.getLayer(SCHEME_ROUTE_GLOW_LAYER)) {
+      schemeMap.addLayer({
+        id: SCHEME_ROUTE_GLOW_LAYER,
+        type: 'line',
+        source: SCHEME_ROUTE_SOURCE,
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round'
+        },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 9,
+          'line-opacity': 0.35,
+          'line-blur': 1.2
+        }
+      }, beforeId);
+    }
 
-    const terminalStops = ROUTE_TERMINAL_STOPS[routeNum] || [trackData.name.split('—')[0]?.trim(), trackData.name.split('—')[1]?.trim()].filter(Boolean);
+    if (!schemeMap.getLayer(SCHEME_ROUTE_MAIN_LAYER)) {
+      schemeMap.addLayer({
+        id: SCHEME_ROUTE_MAIN_LAYER,
+        type: 'line',
+        source: SCHEME_ROUTE_SOURCE,
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round'
+        },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 5,
+          'line-opacity': 0.95
+        }
+      }, beforeId);
+    }
+  }
+
+  function updateSchemeRouteSource(features) {
+    if (!schemeMap) return;
+    try {
+      ensureSchemeRouteLayers();
+      const source = schemeMap.getSource(SCHEME_ROUTE_SOURCE);
+      if (source && typeof source.setData === 'function') {
+        source.setData({ type: 'FeatureCollection', features });
+      }
+    } catch (err) {
+      console.warn('Не удалось обновить линии маршрутов на 3D-карте:', err);
+    }
+  }
+
+  function clearSchemeStopMarkers() {
+    schemeStopMarkers.forEach(marker => {
+      try { marker.remove(); } catch (err) {}
+    });
+    schemeStopMarkers = [];
+    if (schemeTooltipOwner && schemeTooltipOwner.startsWith('stop:')) {
+      hideSchemeTooltip();
+    }
+  }
+
+  function drawSchemeTerminalStops(routeNum) {
+    if (!schemeMap) return;
+    const trackData = REAL_TRACKS[routeNum];
+    if (!trackData) return;
+
+    const fallbackStops = String(trackData.name || '')
+      .split(/[—–-]/)
+      .map(part => part.trim())
+      .filter(Boolean);
+    const terminalStops = ROUTE_TERMINAL_STOPS[routeNum] || fallbackStops;
 
     terminalStops.forEach((sName, sIdx) => {
       const coord = KNOWN_STOPS_GEO[sName];
       if (!coord) return;
 
-      const isFirst = (sIdx === 0);
+      const isFirst = sIdx === 0;
       const pinColor = isFirst ? '#10b981' : '#ef4444';
-      const pinHtml = `<div class="leaflet-stop-dot highlight" style="background:${pinColor}; border-color:#ffffff; box-shadow:0 0 9px ${pinColor}; width:13px; height:13px; border-radius:50%; border:2.5px solid #fff;" title="Остановка: ${sName}"></div>`;
+      const kindLabel = isFirst ? 'Начальная' : 'Конечная';
+      const lngLat = [coord[1], coord[0]];
+      const owner = `stop:${routeNum}:${sIdx}`;
+      const popupHtml = `<strong>Остановка: ${sName}</strong> <small style="color:${pinColor};">(${kindLabel})</small>`;
 
-      const icon = L.divIcon({
-        className: 'leaflet-stop-pin',
-        html: pinHtml,
-        iconSize: [14, 14],
-        iconAnchor: [7, 7]
-      });
+      const el = document.createElement('div');
+      el.className = `scheme-stop-pin ${isFirst ? 'is-start' : 'is-end'}`;
+      el.title = `Остановка: ${sName} (${kindLabel})`;
+      const dot = document.createElement('span');
+      dot.className = 'scheme-stop-dot';
+      el.appendChild(dot);
 
-      L.marker(coord, { icon: icon })
-        .bindTooltip(`<b>Остановка: ${sName}</b> <small style="color:${pinColor};">(${isFirst ? 'Начальная' : 'Конечная'})</small>`, { direction: 'top' })
-        .addTo(stopMarkersGroup);
+      el.addEventListener('mouseenter', () => showSchemeTooltip(owner, lngLat, popupHtml, [0, -16]));
+      el.addEventListener('mouseleave', () => hideSchemeTooltip(owner));
+
+      const marker = new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat(lngLat)
+        .addTo(schemeMap);
+      schemeStopMarkers.push(marker);
     });
+  }
+
+  // Draw road-aligned routes (GeoJSON lines) and terminal stop pins on MapLibre map
+  function drawRouteOnMap(routeNum, options = {}) {
+    if (!schemeMap || !schemeMapReady) return;
+    const fit = options.fit !== false;
+
+    clearSchemeStopMarkers();
+
+    const routesToDraw = getTrackRouteKeys(routeNum);
+    const features = [];
+    routesToDraw.forEach(rKey => {
+      const trackData = REAL_TRACKS[rKey];
+      if (!trackData || !trackData.points || trackData.points.length < 2) return;
+      const color = trackData.color || ROUTE_BRAND_COLORS[rKey] || '#f59e0b';
+      features.push({
+        type: 'Feature',
+        properties: { route: rKey, color },
+        geometry: {
+          type: 'LineString',
+          coordinates: trackData.points.map(pt => [pt[1], pt[0]])
+        }
+      });
+    });
+
+    updateSchemeRouteSource(features);
+
+    if (fit) {
+      schemeMapNeedsFitOnStyleLoad = false;
+    }
+
+    if (routeNum === 'none' || routesToDraw.length === 0) {
+      return;
+    }
+
+    if (fit) {
+      fitSchemeMapToSelection(routeNum);
+    }
+
+    // Terminal stops are shown only for a concrete single route
+    if (isSingleTrackRoute(routeNum)) {
+      drawSchemeTerminalStops(routeNum);
+    }
   }
 
   // Update active route description in sidebar footer
@@ -1332,243 +1814,478 @@
     return 12742 * Math.asin(Math.sqrt(a));
   }
 
-  // Calculate coordinates along polyline based on progress 0..1
-  function interpolateLeafletPolyline(points, progress) {
-    if (!points || points.length < 2) return null;
-    const clampedProgress = Math.max(0, Math.min(1, progress));
+  // ==========================================================================
+  // ROAD TRACK GEOMETRY: DISTANCE, POSITION, TRAVEL BEARING & LOOKAHEAD
+  // ==========================================================================
+  function normalizeAngle360(deg) {
+    return ((deg % 360) + 360) % 360;
+  }
 
+  // Travel bearing of a track segment in degrees clockwise from north (0=N, 90=E)
+  function getSegmentBearing(p1, p2) {
+    const latRad = ((p1[0] + p2[0]) / 2) * Math.PI / 180;
+    const dx = (p2[1] - p1[1]) * Math.cos(latRad);
+    const dy = (p2[0] - p1[0]);
+    return normalizeAngle360(Math.atan2(dx, dy) * 180 / Math.PI);
+  }
+
+  // Cumulative segment lengths (km) for a [lat, lon] polyline
+  function getTrackMetrics(points) {
     const segLens = [];
     let total = 0;
     for (let i = 0; i < points.length - 1; i++) {
-      const d = distanceLatLon(points[i][0], points[i][1], points[i+1][0], points[i+1][1]);
+      const d = distanceLatLon(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1]);
       segLens.push(d);
       total += d;
     }
+    return { segLens, total };
+  }
 
-    if (total === 0) return { lat: points[0][0], lon: points[0][1], angle: 0 };
-
-    const target = clampedProgress * total;
+  // Position + travel bearing at distKm along the polyline
+  function locateOnTrack(points, metrics, distKm) {
+    const { segLens, total } = metrics;
+    const clamped = Math.max(0, Math.min(total, distKm));
     let accum = 0;
 
     for (let i = 0; i < segLens.length; i++) {
       const sl = segLens[i];
-      if (accum + sl >= target || i === segLens.length - 1) {
-        const frac = sl > 0 ? (target - accum) / sl : 0;
+      if (sl > 0 && accum + sl >= clamped) {
+        const frac = (clamped - accum) / sl;
         const p1 = points[i];
-        const p2 = points[i+1];
-        const lat = p1[0] + (p2[0] - p1[0]) * frac;
-        const lon = p1[1] + (p2[1] - p1[1]) * frac;
-
-        // Angle
-        const dLon = (p2[1] - p1[1]);
-        const dLat = (p2[0] - p1[0]);
-        const angle = Math.round(Math.atan2(dLon, dLat) * 180 / Math.PI);
-
-        return { lat, lon, angle };
+        const p2 = points[i + 1];
+        return {
+          lat: p1[0] + (p2[0] - p1[0]) * frac,
+          lon: p1[1] + (p2[1] - p1[1]) * frac,
+          bearing: getSegmentBearing(p1, p2)
+        };
       }
       accum += sl;
     }
 
-    const last = points[points.length - 1];
-    return { lat: last[0], lon: last[1], angle: 0 };
+    // Zero-length track or degenerate tail: fall back to the last usable segment
+    for (let i = points.length - 2; i >= 0; i--) {
+      const p1 = points[i];
+      const p2 = points[i + 1];
+      if (p1[0] !== p2[0] || p1[1] !== p2[1]) {
+        const last = points[points.length - 1];
+        return { lat: last[0], lon: last[1], bearing: getSegmentBearing(p1, p2) };
+      }
+    }
+    return { lat: points[0][0], lon: points[0][1], bearing: 0 };
   }
 
-  // Live bus movement on Leaflet map
-  function updateLiveMapRadar() {
-    if (!leafletMap) return;
+  // Shift a point by meters along a compass bearing
+  function offsetLatLon(lat, lon, bearingDeg, meters) {
+    const rad = bearingDeg * Math.PI / 180;
+    const cosLat = Math.max(0.2, Math.cos(lat * Math.PI / 180));
+    return {
+      lat: lat + (meters * Math.cos(rad)) / 111320,
+      lon: lon + (meters * Math.sin(rad)) / (111320 * cosLat)
+    };
+  }
 
-    // Clear previous bus markers
-    activeBusMarkers.forEach(m => leafletMap.removeLayer(m));
-    activeBusMarkers = [];
+  // Pose of a bus on a track at progress 0..1, plus a lookahead point for the 3D camera
+  function sampleTrackPose(points, progress, aheadMeters = 0) {
+    if (!points || points.length < 2) return null;
+    const metrics = getTrackMetrics(points);
+    const clampedProgress = Math.max(0, Math.min(1, progress));
 
-    // If 'none', don't show buses
-    if (selectedSchemeRoute === 'none') {
+    if (metrics.total <= 0) {
+      const lat = points[0][0];
+      const lon = points[0][1];
+      return { lat, lon, bearing: 0, aheadLat: lat, aheadLon: lon };
+    }
+
+    const distKm = clampedProgress * metrics.total;
+    const pos = locateOnTrack(points, metrics, distKm);
+
+    const aheadKm = distKm + aheadMeters / 1000;
+    let ahead = locateOnTrack(points, metrics, aheadKm);
+    if (aheadKm > metrics.total) {
+      // Continue straight past the terminal so the camera glides to the end smoothly
+      const extra = offsetLatLon(ahead.lat, ahead.lon, ahead.bearing, (aheadKm - metrics.total) * 1000);
+      ahead = { lat: extra.lat, lon: extra.lon };
+    }
+
+    return {
+      lat: pos.lat,
+      lon: pos.lon,
+      bearing: pos.bearing,
+      aheadLat: ahead.lat,
+      aheadLon: ahead.lon
+    };
+  }
+
+  // ==========================================================================
+  // 3D "FROM THE BUS CABIN" FOLLOW MODE
+  // ==========================================================================
+  function isBusFollowable(state) {
+    return Boolean(
+      state &&
+      state.isLive &&
+      isSingleTrackRoute(selectedSchemeRoute) &&
+      String(state.routeNum) === String(selectedSchemeRoute)
+    );
+  }
+
+  function applyCabinInteractionLock() {
+    if (!schemeMap) return;
+    const active = Boolean(busFollow);
+    if (schemeMapViewport) {
+      schemeMapViewport.classList.toggle('is-cabin-mode', active);
+    }
+    if (schemeCabinHud) {
+      schemeCabinHud.setAttribute('aria-hidden', active ? 'false' : 'true');
+    }
+
+    const handlers = ['dragPan', 'dragRotate', 'scrollZoom', 'boxZoom', 'keyboard', 'doubleClickZoom'];
+    handlers.forEach(name => {
+      const handler = schemeMap[name];
+      if (!handler) return;
+      try {
+        if (active) handler.disable();
+        else handler.enable();
+      } catch (err) {}
+    });
+    if (schemeMap.touchZoomRotate) {
+      try {
+        if (active) schemeMap.touchZoomRotate.disable();
+        else schemeMap.touchZoomRotate.enable();
+      } catch (err) {}
+    }
+    if (schemeMap.touchPitch) {
+      try {
+        if (active) schemeMap.touchPitch.disable();
+        else schemeMap.touchPitch.enable();
+      } catch (err) {}
+    }
+
+    syncFollowedBusVisibility();
+  }
+
+  function syncFollowedBusVisibility() {
+    schemeBusMarkers.forEach((entry, key) => {
+      entry.el.classList.toggle('is-followed', Boolean(busFollow && busFollow.busKey === key));
+    });
+  }
+
+  function updateCabinHud(state) {
+    if (!state) {
+      if (schemeCabinRoute) schemeCabinRoute.textContent = '';
+      if (schemeCabinSub) schemeCabinSub.textContent = '';
       return;
     }
+    const directionLabel = state.direction === 'outbound' ? 'прямой рейс' : 'обратный рейс';
+    const percent = Math.round(Math.max(0, Math.min(1, state.progress)) * 100);
+    if (schemeCabinRoute) {
+      schemeCabinRoute.textContent = `Маршрут №${state.routeNum} · ${directionLabel}`;
+    }
+    if (schemeCabinSub) {
+      schemeCabinSub.textContent = `Следуем к «${state.dest}» · ${percent}% пути · отпр. ${state.tStart}`;
+    }
+  }
+
+  function updateCabinCamera(state, isEntering = false) {
+    if (!schemeMap || !schemeMapReady || !busFollow || !state) return;
+    const center = [state.aheadLon, state.aheadLat];
+    const reducedMotion = prefersReducedMotion();
+
+    if (isEntering || !busFollowHasFlown || cabinCameraBearing === null) {
+      cabinCameraBearing = normalizeAngle360(state.bearing);
+      busFollowHasFlown = true;
+      schemeMap.flyTo({
+        center,
+        zoom: CABIN_VIEW_ZOOM,
+        pitch: CABIN_VIEW_PITCH,
+        bearing: cabinCameraBearing,
+        duration: reducedMotion ? 0 : CABIN_VIEW_ENTER_DURATION,
+        curve: 1.25,
+        essential: true
+      });
+      return;
+    }
+
+    // Keep the camera bearing continuous so it always turns the shortest way
+    let delta = normalizeAngle360(state.bearing) - normalizeAngle360(cabinCameraBearing);
+    if (delta > 180) delta -= 360;
+    if (delta < -180) delta += 360;
+    cabinCameraBearing += delta;
+
+    schemeMap.easeTo({
+      center,
+      zoom: CABIN_VIEW_ZOOM,
+      pitch: CABIN_VIEW_PITCH,
+      bearing: cabinCameraBearing,
+      duration: reducedMotion ? 0 : CABIN_VIEW_FOLLOW_DURATION,
+      easing: (t) => t,
+      essential: true
+    });
+  }
+
+  // Fly into the bus and keep the camera in its cabin until the user exits
+  function enterCabinView(busKey) {
+    const state = activeBusIndex.get(busKey);
+    if (!state || !schemeMap || !schemeMapReady || !isBusFollowable(state)) return;
+
+    hideSchemeTooltip();
+    busFollow = { busKey, routeNum: state.routeNum };
+    busFollowHasFlown = false;
+    cabinCameraBearing = null;
+    applyCabinInteractionLock();
+    updateCabinHud(state);
+    updateCabinCamera(state, true);
+  }
+
+  // Leave cabin view; return to route overview unless the caller re-fits/closes
+  function exitCabinView(reason = 'exit', options = {}) {
+    if (!busFollow) return;
+    busFollow = null;
+    busFollowHasFlown = false;
+    cabinCameraBearing = null;
+    applyCabinInteractionLock();
+    updateCabinHud(null);
+
+    const shouldRestore = options.restoreView !== false && reason !== 'route-change' && reason !== 'modal-close';
+    if (shouldRestore) {
+      restoreSchemeOverview();
+    }
+  }
+
+  // ==========================================================================
+  // LIVE BUS RADAR: GPS-LIKE MOVEMENT ALONG EXACT ROAD TRACKS (1s TICK)
+  // ==========================================================================
+  // Split indices for each route: where outbound ends (terminal) and inbound starts
+  const ROUTE_TERMINAL_SPLIT = {
+    "3": 63,
+    "5": 69,
+    "6": 56,
+    "7": 33,
+    "9": 87,
+    "10": 81,
+    "11": 17,
+    "15": 45
+  };
+
+  function computeLiveBusStates() {
+    const states = new Map();
+    if (selectedSchemeRoute === 'none') return states;
 
     const now = getNow();
     const nowMinutes = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
     const weekendToday = isWeekend(now);
 
-    let routesToCheck = [];
-    if (selectedSchemeRoute === 'all') {
-      routesToCheck = Object.keys(REAL_TRACKS);
-    } else if (selectedSchemeRoute === 'branch_northern') {
-      routesToCheck = Object.keys(REAL_TRACKS).filter(k => REAL_TRACKS[k].branch === 'northern');
-    } else if (selectedSchemeRoute === 'branch_western') {
-      routesToCheck = Object.keys(REAL_TRACKS).filter(k => REAL_TRACKS[k].branch === 'western');
-    } else if (REAL_TRACKS[selectedSchemeRoute]) {
-      routesToCheck = [selectedSchemeRoute];
-    } else {
-      return;
-    }
-
-    routesToCheck.forEach(rNum => {
+    getTrackRouteKeys(selectedSchemeRoute).forEach(rNum => {
       const trackData = REAL_TRACKS[rNum];
-      if (!trackData) return;
-
       const route = allRoutes.find(r => r.number === rNum);
-      if (!route) return;
+      if (!trackData || !trackData.points || trackData.points.length < 2 || !route) return;
 
-      route.sections.forEach(sec => {
+      const splitIdx = ROUTE_TERMINAL_SPLIT[rNum] || Math.floor(trackData.points.length / 2);
+      const outboundPts = trackData.points.slice(0, splitIdx + 1);
+      const inboundPts = trackData.points.slice(splitIdx);
+      const busColor = trackData.color || ROUTE_BRAND_COLORS[rNum] || '#f59e0b';
+
+      const addBus = (info) => {
+        const targetPts = (info.direction === 'inbound' && inboundPts.length >= 2) ? inboundPts : outboundPts;
+        const pose = sampleTrackPose(targetPts, info.progress, CABIN_VIEW_AHEAD_METERS);
+        if (!pose) return;
+        const busKey = `${rNum}|${info.secIdx}|${info.tripIdx}|${info.direction}|${info.tStart}`;
+        states.set(busKey, {
+          busKey,
+          routeNum: rNum,
+          direction: info.direction,
+          origin: info.origin,
+          dest: info.dest,
+          tStart: info.tStart,
+          progress: info.progress,
+          isLive: true,
+          color: busColor,
+          lat: pose.lat,
+          lon: pose.lon,
+          bearing: pose.bearing,
+          aheadLat: pose.aheadLat,
+          aheadLon: pose.aheadLon
+        });
+      };
+
+      route.sections.forEach((sec, secIdx) => {
         if (sec.type === 'weekday' && weekendToday) return;
         if (sec.type === 'weekend' && !weekendToday) return;
 
         const stops = sec.stops;
-        if (!stops || stops.length < 2) return;
+        if (!stops || stops.length < 2 || !Array.isArray(sec.schedule)) return;
 
-        // Two endpoints of the route
         const firstStop = stops[0];
         const lastStop = stops[stops.length - 1];
 
-        // Search for currently active buses in both directions (Outbound: firstStop -> lastStop, Inbound: lastStop -> firstStop)
-        let activeBuses = [];
-        let nearestOutbound = null;
-        let nearestInbound = null;
-        let minDiffOut = Infinity;
-        let minDiffIn = Infinity;
-
-        sec.schedule.forEach(trip => {
-          // Outbound: starts from firstStop
+        sec.schedule.forEach((trip, tripIdx) => {
+          // Outbound: starts from firstStop, ends at lastStop
           const tOutObj = trip[firstStop];
           if (tOutObj && tOutObj.time) {
             const [h, m] = tOutObj.time.split(':').map(Number);
             const startOutMin = h * 60 + m;
             let endOutMin = startOutMin + 26; // default 26 min trip
-
-            // If arrival time at lastStop is specified, use exact time
             const tEndObj = trip[lastStop];
             if (tEndObj && tEndObj.time) {
               const [eh, em] = tEndObj.time.split(':').map(Number);
               const exactEnd = eh * 60 + em;
               if (exactEnd > startOutMin) endOutMin = exactEnd;
             }
-
             if (nowMinutes >= startOutMin && nowMinutes <= endOutMin) {
               const rawProgress = (nowMinutes - startOutMin) / (endOutMin - startOutMin);
-              activeBuses.push({
-                direction: 'outbound',
-                dest: lastStop,
-                origin: firstStop,
-                tStart: tOutObj.time,
-                progress: Math.max(0.02, Math.min(0.98, rawProgress)),
-                isLive: true
+              addBus({
+                secIdx, tripIdx, direction: 'outbound',
+                origin: firstStop, dest: lastStop, tStart: tOutObj.time,
+                progress: Math.max(0.02, Math.min(0.98, rawProgress))
               });
-            } else {
-              const diff = Math.abs(nowMinutes - startOutMin);
-              if (diff < minDiffOut) {
-                minDiffOut = diff;
-                nearestOutbound = {
-                  direction: 'outbound',
-                  dest: lastStop,
-                  origin: firstStop,
-                  tStart: tOutObj.time,
-                  progress: 0.28,
-                  isLive: false
-                };
-              }
             }
           }
 
-          // Inbound: starts from lastStop
+          // Inbound: starts from lastStop, ends at firstStop
           const tInObj = trip[lastStop];
           if (tInObj && tInObj.time) {
             const [h, m] = tInObj.time.split(':').map(Number);
             const startInMin = h * 60 + m;
             const endInMin = startInMin + 26;
-
             if (nowMinutes >= startInMin && nowMinutes <= endInMin) {
               const rawProgress = (nowMinutes - startInMin) / (endInMin - startInMin);
-              activeBuses.push({
-                direction: 'inbound',
-                dest: firstStop,
-                origin: lastStop,
-                tStart: tInObj.time,
-                progress: Math.max(0.02, Math.min(0.98, rawProgress)),
-                isLive: true
+              addBus({
+                secIdx, tripIdx, direction: 'inbound',
+                origin: lastStop, dest: firstStop, tStart: tInObj.time,
+                progress: Math.max(0.02, Math.min(0.98, rawProgress))
               });
-            } else {
-              const diff = Math.abs(nowMinutes - startInMin);
-              if (diff < minDiffIn) {
-                minDiffIn = diff;
-                nearestInbound = {
-                  direction: 'inbound',
-                  dest: firstStop,
-                  origin: lastStop,
-                  tStart: tInObj.time,
-                  progress: 0.55,
-                  isLive: false
-                };
-              }
             }
-          }
-        });
-
-        // Determine buses to show: только рейсы, которые прямо сейчас в пути.
-        // После последнего рейса схема остаётся чистой — никаких плановых призраков.
-        const busesToShow = activeBuses;
-
-        // Split indices for each route: where outbound ends (terminal) and inbound starts
-        const ROUTE_TERMINAL_SPLIT = {
-          "3": 63,
-          "5": 69,
-          "6": 56,
-          "7": 33,
-          "9": 87,
-          "10": 81,
-          "11": 17,
-          "15": 45
-        };
-
-        const splitIdx = ROUTE_TERMINAL_SPLIT[rNum] || Math.floor(trackData.points.length / 2);
-        const outboundPts = trackData.points.slice(0, splitIdx + 1);
-        const inboundPts = trackData.points.slice(splitIdx);
-
-        busesToShow.forEach(({ direction, dest, origin, tStart, progress, isLive }) => {
-          // Use outbound segment for outbound trips, and inbound return segment for inbound trips!
-          const targetPts = (direction === 'inbound' && inboundPts.length >= 2) ? inboundPts : outboundPts;
-          const busPos = interpolateLeafletPolyline(targetPts, progress);
-          if (busPos) {
-            const busColor = trackData.color || ROUTE_BRAND_COLORS[rNum] || '#f59e0b';
-            const headingAngle = busPos.angle - 90;
-            const dirArrow = direction === 'inbound' ? '◀' : '▶';
-
-            const iconHtml = `
-              <div class="leaflet-bus-marker-wrap">
-                <div class="leaflet-bus-badge" style="background: ${busColor}; font-weight:800;">
-                  № ${rNum} ${dirArrow}
-                </div>
-                <div class="leaflet-bus-svg-wrap" style="transform: rotate(${headingAngle}deg);">
-                  <svg width="34" height="22" viewBox="0 0 50 30" fill="none">
-                    <rect x="4" y="5" width="40" height="20" rx="4" fill="${busColor}" stroke="#fff" stroke-width="2" />
-                    <rect x="10" y="3" width="28" height="4" rx="1.5" fill="#ffffff" />
-                    <rect x="8" y="9" width="30" height="7" rx="1.5" fill="#1e252d" />
-                    <circle cx="43" cy="15" r="3.5" fill="#fef08a" />
-                  </svg>
-                </div>
-              </div>
-            `;
-
-            const busIcon = L.divIcon({
-              className: 'leaflet-bus-icon',
-              html: iconHtml,
-              iconSize: [46, 46],
-              iconAnchor: [23, 23]
-            });
-
-            const marker = L.marker([busPos.lat, busPos.lon], { icon: busIcon })
-              .bindTooltip(`
-                <strong>Маршрут №${rNum} (${direction === 'outbound' ? 'Прямой' : 'Обратный'})</strong><br>
-                <span>Направление: ➔ <b>${dest}</b></span><br>
-                <small>${isLive ? '🟢 В рейсе • Отпр. в ' + tStart : '⏰ Плановый рейс: ' + tStart}</small>
-              `, { direction: 'top' })
-              .addTo(leafletMap);
-
-            activeBusMarkers.push(marker);
           }
         });
       });
     });
+
+    return states;
+  }
+
+  function getBusTooltipHtml(state) {
+    const dirLabel = state.direction === 'outbound' ? 'Прямой' : 'Обратный';
+    const liveLabel = state.isLive
+      ? `🟢 В рейсе • Отпр. в ${state.tStart}`
+      : `⏰ Плановый рейс: ${state.tStart}`;
+    const percent = Math.round(Math.max(0, Math.min(1, state.progress)) * 100);
+    const hint = isBusFollowable(state)
+      ? '<div class="scheme-tooltip-hint">🚌 Нажмите — 3D-вид из кабины</div>'
+      : '';
+    return `
+      <strong>Маршрут №${state.routeNum} (${dirLabel})</strong><br>
+      <span>Направление: ➔ <b>${state.dest}</b></span><br>
+      <small>${liveLabel} • ${percent}% пути</small>${hint}
+    `;
+  }
+
+  function createSchemeBusMarker(busKey, state) {
+    if (!schemeMap) return null;
+    const el = document.createElement('div');
+    el.className = 'scheme-bus-icon';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'scheme-bus-marker-wrap';
+
+    const badge = document.createElement('div');
+    badge.className = 'scheme-bus-badge';
+
+    const svgWrap = document.createElement('div');
+    svgWrap.className = 'scheme-bus-svg-wrap';
+    svgWrap.style.color = state.color;
+    svgWrap.innerHTML = `
+      <svg width="34" height="22" viewBox="0 0 50 30" fill="none" aria-hidden="true">
+        <rect x="4" y="5" width="40" height="20" rx="4" fill="currentColor" stroke="#fff" stroke-width="2" />
+        <rect x="10" y="3" width="28" height="4" rx="1.5" fill="#ffffff" />
+        <rect x="8" y="9" width="30" height="7" rx="1.5" fill="#1e252d" />
+        <circle cx="43" cy="15" r="3.5" fill="#fef08a" />
+      </svg>
+    `;
+
+    wrap.appendChild(badge);
+    wrap.appendChild(svgWrap);
+    el.appendChild(wrap);
+
+    const owner = `bus:${busKey}`;
+    el.addEventListener('mouseenter', () => {
+      const latest = activeBusIndex.get(busKey);
+      if (!latest) return;
+      showSchemeTooltip(owner, [latest.lon, latest.lat], getBusTooltipHtml(latest), [0, -26]);
+    });
+    el.addEventListener('mouseleave', () => hideSchemeTooltip(owner));
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const latest = activeBusIndex.get(busKey);
+      if (!latest || !isBusFollowable(latest)) return;
+      if (busFollow && busFollow.busKey === busKey) return;
+      enterCabinView(busKey);
+    });
+
+    const marker = new maplibregl.Marker({ element: el, anchor: 'center' })
+      .setLngLat([state.lon, state.lat])
+      .addTo(schemeMap);
+
+    return { marker, el, badgeEl: badge, svgWrapEl: svgWrap, iconAngle: null };
+  }
+
+  function updateLiveMapRadar() {
+    const nextStates = computeLiveBusStates();
+    activeBusIndex = nextStates;
+
+    if (!schemeMap || !schemeMapReady) return;
+
+    // Drop markers of trips that are no longer on the line
+    schemeBusMarkers.forEach((entry, key) => {
+      if (nextStates.has(key)) return;
+      if (schemeTooltipOwner === `bus:${key}`) hideSchemeTooltip();
+      try { entry.marker.remove(); } catch (err) {}
+      schemeBusMarkers.delete(key);
+    });
+
+    // Create or smoothly move bus markers
+    nextStates.forEach((state, key) => {
+      let entry = schemeBusMarkers.get(key);
+      if (!entry) {
+        entry = createSchemeBusMarker(key, state);
+        if (!entry) return;
+        schemeBusMarkers.set(key, entry);
+      }
+
+      const followable = isBusFollowable(state);
+      const owner = `bus:${key}`;
+
+      entry.marker.setLngLat([state.lon, state.lat]);
+      entry.badgeEl.textContent = `№ ${state.routeNum} ${state.direction === 'inbound' ? '◀' : '▶'}`;
+      entry.badgeEl.style.background = state.color;
+
+      // Unwrap icon rotation so CSS transitions never spin the long way round
+      const targetIconAngle = state.bearing - 90;
+      if (entry.iconAngle === null) {
+        entry.iconAngle = targetIconAngle;
+      } else {
+        const diff = ((targetIconAngle - entry.iconAngle) % 360 + 540) % 360 - 180;
+        entry.iconAngle += diff;
+      }
+      entry.svgWrapEl.style.transform = `rotate(${entry.iconAngle}deg)`;
+
+      entry.el.classList.toggle('is-followable', followable);
+      entry.el.classList.toggle('is-followed', Boolean(busFollow && busFollow.busKey === key));
+      entry.el.title = followable ? `3D-вид из кабины автобуса №${state.routeNum}` : '';
+
+      if (schemeTooltipOwner === owner) {
+        showSchemeTooltip(owner, [state.lon, state.lat], getBusTooltipHtml(state), [0, -26]);
+      }
+    });
+
+    // Follow the chosen bus from its cabin, or leave if its trip has finished
+    if (busFollow) {
+      const followedState = nextStates.get(busFollow.busKey);
+      if (!followedState || !isBusFollowable(followedState)) {
+        exitCabinView('trip-end');
+      } else {
+        updateCabinHud(followedState);
+        updateCabinCamera(followedState, false);
+      }
+    }
   }
 
   // Check and display fallback banner if offline snapshot is in use

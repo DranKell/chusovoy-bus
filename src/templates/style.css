@@ -483,21 +483,284 @@ body {
   margin: auto !important;
 }
 
-.leaflet-map-container {
-  width: 100%;
-  height: 100%;
-  position: absolute;
-  inset: 0;
-  background: #1e293b;
-  z-index: 1;
-}
-
 .scheme-map-viewport {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   position: relative;
   overflow: hidden;
   padding: 0;
   background: #14171c;
+  isolation: isolate;
+}
+
+.scheme-map-3d {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #14171c;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.scheme-map-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  text-align: center;
+  color: #cbd5e1;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  background: radial-gradient(circle at 50% 35%, #1e293b, #0f141a 75%);
+}
+
+/* MapLibre attribution + the "followed bus" 3D cabin HUD */
+.scheme-map-badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: var(--radius-full);
+  background: rgba(15, 23, 42, 0.72);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(8px);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+.scheme-map-attribution {
+  position: absolute;
+  right: 8px;
+  bottom: 6px;
+  z-index: 520;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.62);
+  color: #e2e8f0;
+  font-size: 0.64rem;
+  line-height: 1.4;
+  backdrop-filter: blur(4px);
+  white-space: nowrap;
+}
+
+.scheme-map-attribution a {
+  color: #93c5fd;
+  text-decoration: none;
+}
+
+.scheme-map-attribution a:hover {
+  text-decoration: underline;
+}
+
+/* MapLibre navigation controls: dark glass style on both map themes */
+.scheme-map-3d .maplibregl-ctrl-top-right {
+  top: 8px;
+  right: 8px;
+  z-index: 510;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+.scheme-map-3d .maplibregl-ctrl-group {
+  background: rgba(15, 23, 42, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 10px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+
+.scheme-map-3d .maplibregl-ctrl-group:not(:empty) {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.scheme-map-3d .maplibregl-ctrl-group button {
+  width: 34px;
+  height: 34px;
+}
+
+.scheme-map-3d .maplibregl-ctrl-group button + button {
+  border-top-color: rgba(255, 255, 255, 0.14);
+}
+
+.scheme-map-3d .maplibregl-ctrl button .maplibregl-ctrl-icon {
+  filter: invert(1) brightness(1.85);
+  opacity: 0.92;
+}
+
+.scheme-map-3d .maplibregl-ctrl button:not(:disabled):hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.scheme-map-3d .maplibregl-ctrl button:not(:disabled):active {
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+/* Tooltip popup used for buses and terminal stops */
+.scheme-map-tooltip {
+  z-index: 560;
+}
+
+.scheme-map-tooltip .maplibregl-popup-content {
+  background: rgba(15, 20, 26, 0.95);
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 9px;
+  padding: 0.5rem 0.7rem;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+  white-space: normal;
+}
+
+.scheme-map-tooltip .maplibregl-popup-tip {
+  display: none;
+}
+
+.scheme-map-tooltip .scheme-tooltip-hint {
+  margin-top: 0.35rem;
+  padding-top: 0.3rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+  color: #fbbf24;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* "3D view from the bus cabin" HUD (active only while following a bus) */
+.scheme-cabin-hud {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 540;
+  display: none;
+  flex-direction: column;
+  gap: 0.2rem;
+  width: max-content;
+  max-width: min(340px, calc(100% - 76px));
+  padding: 0.7rem 0.8rem 0.75rem;
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(15, 23, 42, 0.94), rgba(15, 23, 42, 0.8));
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  color: #f8fafc;
+  backdrop-filter: blur(12px);
+  pointer-events: auto;
+}
+
+.scheme-map-viewport.is-cabin-mode .scheme-cabin-hud {
+  display: flex;
+  animation: schemeCabinHudIn 0.24s ease both;
+}
+
+@keyframes schemeCabinHudIn {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.scheme-cabin-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #fbbf24;
+}
+
+.scheme-cabin-kicker .pulse-dot {
+  width: 7px;
+  height: 7px;
+  background-color: #34d399;
+  box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.5);
+  animation: pulse-ring 1.6s infinite;
+  flex-shrink: 0;
+}
+
+.scheme-cabin-route {
+  font-size: 0.95rem;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #ffffff;
+  overflow-wrap: anywhere;
+}
+
+.scheme-cabin-sub {
+  font-size: 0.73rem;
+  line-height: 1.35;
+  color: #cbd5e1;
+}
+
+.scheme-cabin-exit {
+  margin-top: 0.45rem;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.scheme-cabin-exit:hover {
+  background: rgba(251, 191, 36, 0.22);
+  border-color: rgba(251, 191, 36, 0.65);
+}
+
+.scheme-cabin-exit:active {
+  transform: translateY(1px);
+}
+
+.scheme-cabin-exit:focus-visible {
+  outline: 2px solid #fbbf24;
+  outline-offset: 2px;
+}
+
+.scheme-cabin-exit kbd {
+  font: inherit;
+  font-size: 0.66rem;
+  font-weight: 800;
+  padding: 0.08rem 0.32rem;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #e2e8f0;
+}
+
+.scheme-map-viewport.is-cabin-mode .scheme-map-badge {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.scheme-map-viewport.is-cabin-mode .scheme-map-3d .maplibregl-ctrl-top-right {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .live-radar-badge {
@@ -576,19 +839,7 @@ body {
   overflow: hidden;
 }
 
-/* Left Map Viewport */
-.scheme-map-viewport {
-  flex: 1;
-  overflow: auto;
-  position: relative;
-  padding: 1rem;
-  display: flex;
-  justify-content: flex-start;
-  align-items: flex-start;
-  -webkit-overflow-scrolling: touch;
-  background: #14171c;
-}
-
+/* Legacy static scheme image (kept for unused zoom code) */
 .scheme-map-container {
   position: relative;
   display: block;
@@ -734,70 +985,94 @@ body {
   opacity: 0.95;
 }
 
-/* Custom Leaflet Stop Pin (Intermediate and Terminals) */
-.leaflet-stop-pin {
+/* Terminal Stop Pin (MapLibre DOM marker) */
+.scheme-stop-pin {
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   background: transparent;
   border: none;
-}
-
-.leaflet-stop-dot {
-  width: 10px;
-  height: 10px;
-  background: #ffffff;
-  border: 2px solid #2563eb;
-  border-radius: 50%;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   cursor: pointer;
-  transition: transform 0.15s ease, background 0.15s ease;
 }
 
-.leaflet-stop-dot:hover {
-  transform: scale(1.6);
-  background: #f59e0b;
-}
-
-.leaflet-stop-dot.highlight {
+.scheme-stop-dot {
+  display: block;
   width: 13px;
   height: 13px;
-  background: #f59e0b;
+  border-radius: 50%;
   border: 2.5px solid #ffffff;
-  box-shadow: 0 0 8px rgba(245, 158, 11, 0.8);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
 }
 
-/* Custom Leaflet Bus Vehicle Pin */
-.leaflet-bus-icon {
+.scheme-stop-pin.is-start .scheme-stop-dot {
+  background: #10b981;
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.85), 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.scheme-stop-pin.is-end .scheme-stop-dot {
+  background: #ef4444;
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.85), 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.scheme-stop-pin:hover .scheme-stop-dot {
+  transform: scale(1.35);
+}
+
+/* Live Bus Vehicle Marker (MapLibre DOM marker) */
+.scheme-bus-icon {
+  width: 46px;
+  height: 46px;
   background: transparent;
   border: none;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
-.leaflet-bus-marker-wrap {
+.scheme-bus-icon.is-followable {
+  cursor: pointer;
+}
+
+.scheme-bus-icon.is-followed {
+  display: none !important;
+}
+
+.scheme-bus-marker-wrap {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   width: 46px;
   height: 46px;
-  cursor: pointer;
-  filter: drop-shadow(0 3px 6px rgba(0,0,0,0.5));
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.5));
+  transition: transform 0.15s ease;
 }
 
-.leaflet-bus-badge {
+.scheme-bus-icon.is-followable:hover .scheme-bus-marker-wrap {
+  transform: scale(1.12);
+}
+
+.scheme-bus-badge {
   color: #ffffff;
   font-size: 0.72rem;
   font-weight: 800;
+  line-height: 1.3;
   padding: 1px 6px;
   border-radius: 4px;
   border: 1.5px solid #ffffff;
   white-space: nowrap;
-  box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
   margin-bottom: 2px;
 }
 
-.leaflet-bus-svg-wrap {
+.scheme-bus-svg-wrap {
   position: relative;
   width: 32px;
   height: 20px;
-  transition: transform 0.3s ease;
+  transition: transform 0.85s linear;
+  will-change: transform;
 }
 
 /* Sidebar Footer (Active Route Summary) */
@@ -1880,6 +2155,61 @@ body {
 
   .scheme-modal-body {
     padding: 0;
+  }
+
+  .scheme-map-viewport {
+    min-height: 200px;
+  }
+
+  .scheme-map-badge {
+    top: 8px;
+    left: 8px;
+    display: block;
+    max-width: calc(100% - 64px);
+    padding: 0.25rem 0.55rem;
+    font-size: 0.66rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .scheme-cabin-hud {
+    top: 8px;
+    left: 8px;
+    right: 52px;
+    width: auto;
+    max-width: none;
+    padding: 0.55rem 0.65rem 0.6rem;
+  }
+
+  .scheme-cabin-route {
+    font-size: 0.86rem;
+  }
+
+  .scheme-cabin-sub {
+    font-size: 0.68rem;
+  }
+
+  .scheme-cabin-exit {
+    width: 100%;
+    padding: 0.4rem 0.55rem;
+  }
+
+  .scheme-map-attribution {
+    right: 4px;
+    bottom: 4px;
+    padding: 1px 4px;
+    font-size: 0.58rem;
+  }
+
+  .scheme-map-3d .maplibregl-ctrl-top-right {
+    top: 4px;
+    right: 4px;
+  }
+
+  .scheme-map-3d .maplibregl-ctrl-group button {
+    width: 32px;
+    height: 32px;
   }
 
   .scheme-layout {
